@@ -1,25 +1,13 @@
 import argparse
 import asyncio
 import json
-from dataclasses import dataclass, field
 
-from board import Board
-from move import Move
-from square import Square
-from websockets.exceptions import ConnectionClosed
+from room import GameRoom
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 
-@dataclass
-class Room:
-    board: Board = field(default_factory=Board)
-    clients: dict = field(default_factory=dict)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    moves_played: int = 0
-    move_history: list = field(default_factory=list)
-
-
-rooms = {}
+rooms: dict[str, GameRoom] = {}
 
 
 async def send(websocket, message):
@@ -32,94 +20,88 @@ async def broadcast(room, message):
     for websocket in room.clients:
         try:
             await websocket.send(payload)
-        except ConnectionClosed:
+        except (ConnectionClosed, OSError):
             disconnected.append(websocket)
     for websocket in disconnected:
-        room.clients.pop(websocket, None)
+        room.remove_client(websocket)
+
+
+async def handle_join(websocket, first_message):
+    if not isinstance(first_message, dict):
+        await send(websocket, {"type": "error", "message": "Mensaje inicial inválido."})
+        return None, None
+    if first_message.get("type") != "join":
+        await send(websocket, {"type": "error", "message": "El primer mensaje debe ser join."})
+        return None, None
+
+    raw_room_name = first_message.get("room")
+    room_name = raw_room_name.strip() if isinstance(raw_room_name, str) else ""
+    if not room_name or len(room_name) > 32:
+        await send(websocket, {
+            "type": "error",
+            "message": "La sala debe tener entre 1 y 32 caracteres.",
+        })
+        return None, None
+
+    room = rooms.setdefault(room_name, GameRoom())
+    async with room.lock:
+        try:
+            color = room.add_client(websocket)
+        except ValueError as error:
+            await send(websocket, {"type": "error", "message": str(error)})
+            return None, None
+        await send(websocket, {
+            "type": "joined",
+            "color": color,
+            "players": len(room.clients),
+        })
+        for move in room.move_history:
+            await send(websocket, move)
+        if len(room.clients) == 2:
+            await broadcast(room, {"type": "start"})
+    return room_name, room
 
 
 async def handler(websocket):
+    room_name = None
     room = None
     try:
-        first_message = json.loads(await websocket.recv())
-        if first_message.get("type") != "join":
-            await send(websocket, {"type": "error", "message": "El primer mensaje debe ser join."})
+        try:
+            first_message = json.loads(await websocket.recv())
+        except json.JSONDecodeError:
+            await send(websocket, {"type": "error", "message": "JSON inicial inválido."})
             return
 
-        room_name = str(first_message.get("room", "")).strip()
-        if not room_name or len(room_name) > 32:
-            await send(websocket, {"type": "error", "message": "La sala debe tener entre 1 y 32 caracteres."})
+        room_name, room = await handle_join(websocket, first_message)
+        if room is None:
             return
-
-        room = rooms.setdefault(room_name, Room())
-        async with room.lock:
-            if len(room.clients) >= 2:
-                await send(websocket, {"type": "error", "message": "La sala ya tiene dos jugadores."})
-                return
-            color = "white" if "white" not in room.clients.values() else "black"
-            room.clients[websocket] = color
-            await send(websocket, {
-                "type": "joined",
-                "color": color,
-                "players": len(room.clients),
-            })
-            for move in room.move_history:
-                await send(websocket, move)
-            if len(room.clients) == 2:
-                await broadcast(room, {"type": "start"})
 
         async for raw_message in websocket:
-            message = json.loads(raw_message)
-            if message.get("type") != "move":
+            try:
+                message = json.loads(raw_message)
+            except json.JSONDecodeError:
+                await send(websocket, {"type": "error", "message": "JSON inválido."})
                 continue
-            await process_move(room, websocket, message)
-    except (ConnectionClosed, json.JSONDecodeError):
-        pass
+            if not isinstance(message, dict) or message.get("type") != "move":
+                await send(websocket, {
+                    "type": "error",
+                    "message": "Tipo de mensaje no soportado.",
+                })
+                continue
+            try:
+                move_message = await room.apply_move(websocket, message)
+            except ValueError as error:
+                await send(websocket, {"type": "error", "message": str(error)})
+                continue
+            await broadcast(room, move_message)
+    except ConnectionClosed:
+        return
     finally:
-        if room is not None:
-            room.clients.pop(websocket, None)
-            if not room.clients:
-                rooms.pop(next((name for name, value in rooms.items() if value is room), None), None)
-
-
-async def process_move(room, websocket, message):
-    async with room.lock:
-        color = room.clients.get(websocket)
-        initial_data = message.get("initial", {})
-        final_data = message.get("final", {})
-        try:
-            initial = Square(int(initial_data["row"]), int(initial_data["col"]))
-            final = Square(int(final_data["row"]), int(final_data["col"]))
-        except (KeyError, TypeError, ValueError):
-            await send(websocket, {"type": "error", "message": "Movimiento con formato inválido."})
-            return
-
-        if not Square.in_range(initial.row, initial.col, final.row, final.col):
-            await send(websocket, {"type": "error", "message": "Casillas fuera del tablero."})
-            return
-        piece = room.board.squares[initial.row][initial.col].piece
-        expected_color = "white" if room.moves_played % 2 == 0 else "black"
-        if color != expected_color or piece is None or piece.color != color:
-            await send(websocket, {"type": "error", "message": "No es tu turno."})
-            return
-
-        room.board.calc_moves(piece, initial.row, initial.col)
-        move = Move(initial, final)
-        if not room.board.valid_move(piece, move):
-            await send(websocket, {"type": "error", "message": "Movimiento ilegal."})
-            return
-
-        captured = room.board.squares[final.row][final.col].has_piece()
-        room.board.move(piece, move)
-        room.moves_played += 1
-        move_message = {
-            "type": "move",
-            "initial": {"row": initial.row, "col": initial.col},
-            "final": {"row": final.row, "col": final.col},
-            "captured": captured,
-        }
-        room.move_history.append(move_message)
-        await broadcast(room, move_message)
+        if room is not None and room_name is not None:
+            async with room.lock:
+                room.remove_client(websocket)
+                if not room.has_clients():
+                    rooms.pop(room_name, None)
 
 
 async def main(host, port):

@@ -49,7 +49,15 @@ class OnlineClient:
 
     async def _receive_messages(self, websocket):
         async for raw_message in websocket:
-            self._incoming.put(json.loads(raw_message))
+            try:
+                message = json.loads(raw_message)
+            except json.JSONDecodeError:
+                self._incoming.put({
+                    "type": "error",
+                    "message": "El servidor envió un mensaje inválido.",
+                })
+                continue
+            self._incoming.put(message)
             await self._flush_outgoing(websocket)
 
     async def _flush_outgoing(self, websocket):
